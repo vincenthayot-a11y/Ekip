@@ -1012,6 +1012,14 @@ body.grid-compact .dcol-icons { transform: scale(.8); }
   border-radius: var(--radius-lg);
   border: 1px solid;
 }
+.conflit-bar {
+  position: fixed; left: 0; right: 0; bottom: 0; z-index: 950;
+  display: flex; flex-wrap: wrap; gap: 10px 20px;
+  align-items: center; justify-content: space-between;
+  padding: 14px 20px; background: #fef2f2; color: #7f1d1d;
+  border-top: 2px solid #dc2626; font-size: 14px; line-height: 1.45;
+}
+.conflit-btns { display: flex; flex-wrap: wrap; gap: 8px; }
 .sync-banner--offline {
   background: var(--warn-soft);
   border-color: #fde68a;
@@ -6187,7 +6195,7 @@ const SURPLUS_MAX = 0.20;
      • polyvalent : écart cuisine/salle ....... 3 / jour
      • poste « à éviter » (Jessica en Ouv.) ... 2
    ═══════════════════════════════════════════════════════════════════════════ */
-const APP_VERSION = '23 déc. 2026 — protections contre la perte de données';
+const APP_VERSION = '23 déc. 2026 (2) — envoi bloqué si modifié ailleurs';
 
 function optimiserPlanning(ctx) {
   const D = dim(S.y, S.m);
@@ -7637,7 +7645,8 @@ function exportHtml() {
    Architecture (mêmes protections que La Tambouille) :
    - Toujours sauvegarder en local d'abord (instantané)
    - Le Drive est TOUJOURS relu avant un envoi. S'il a changé ailleurs depuis
-     la dernière synchro, on fusionne (fusion3) au lieu d'écraser
+     la dernière synchro, l'envoi est BLOQUÉ : la saisie reste ici et
+     l'utilisateur choisit (resoudreConflit)
    - Aucun envoi tant que le Drive n'a pas été relu depuis l'ouverture
    - Relecture automatique quand l'app est visible (driveSync)
    - Modifs non envoyées : marquées dans localStorage (ekip_sync / ekip_base)
@@ -7690,6 +7699,9 @@ function setSaveStatus(status) {
   } else if (status === 'pending') {
     el.innerHTML =
       "<span class='save-status--saving'>⏳ Hors ligne</span>";
+  } else if (status === 'bloque') {
+    el.innerHTML =
+      "<span class='save-status--error'>⚠ Envoi bloqué</span>";
   } else if (status === 'error') {
     el.innerHTML =
       "<span class='save-status--error'>⚠ Erreur Drive</span>";
@@ -7767,6 +7779,12 @@ function setLocal(key, value) {
 }
 
 function writeLocal(ts) {
+  if (autreOngletEnAttente()) {
+    if (!_dirty) return true;   // ne pas effacer sa saisie non envoyée
+    makeSnapshot(true);
+    writeSyncState({ dirty: true, baseTs: _baseTs, restore: _restore });
+    if (_baseJson) setLocal(BASE_KEY, _baseJson);
+  }
   return setLocal('plan_v9',
     JSON.stringify(Object.assign(collectData(), { _ts: ts })));
 }
@@ -7774,14 +7792,13 @@ function writeLocal(ts) {
 /* Sauvegarde : local systématique + Drive si configuré. */
 function save() {
   try {
+    const rien = !!GAS_URL && !_dirty && _driveLu &&
+      JSON.stringify(collectData()) === _baseJson;
+    if (GAS_URL && !rien) markDirty();
     writeLocal(Date.now());
     try { makeSnapshot(false); } catch (e) { /* best effort */ }
     if (!GAS_URL) { setSaveStatus('local'); return; }
-    if (!_dirty && _driveLu && JSON.stringify(collectData()) === _baseJson) {
-      setSaveStatus('ok');   // rien de nouveau à envoyer
-      return;
-    }
-    markDirty();
+    if (rien) { setSaveStatus('ok'); return; }   // rien de nouveau à envoyer
     setSaveStatus('saving');
     scheduleSync(800);
   } catch (e) { /* silencieux */ }
@@ -7893,24 +7910,38 @@ let _editSeq = 0;        // compteur de modifications locales
 let _syncBusy = false;
 let _syncAgain = false;
 let _syncTimer = null;
+let _conflit = null;     // version du Drive modifiée ailleurs : envoi bloqué
+let _envoi = null;       // dernier envoi { ts, json }, au cas où la réponse se perd
 let _scriptV2 = false;   // script Google à jour (réponse « meta » légère)
 
 function readSyncState() {
   try { return JSON.parse(localStorage.getItem(SYNC_KEY)) || {}; }
   catch (e) { return {}; }
 }
-function writeSyncState(st) { setLocal(SYNC_KEY, JSON.stringify(st)); }
+function writeSyncState(st) {
+  setLocal(SYNC_KEY, JSON.stringify(Object.assign({ tab: ONGLET }, st)));
+}
+/* Les onglets d'un même navigateur partagent localStorage : un autre onglet
+   y a-t-il une saisie pas encore envoyée ? */
+const ONGLET = Math.random().toString(36).slice(2);
+function autreOngletEnAttente() {
+  if (!GAS_URL) return false;
+  const st = readSyncState();
+  return !!st.dirty && st.tab !== ONGLET;
+}
 
 function markDirty() {
   _editSeq++;
   if (_dirty) return;
   _dirty = true;
+  if (autreOngletEnAttente()) makeSnapshot(true);
   writeSyncState({ dirty: true, baseTs: _baseTs });
   if (_baseJson) setLocal(BASE_KEY, _baseJson);
 }
 function clearDirty() {
   _dirty = false;
   _restore = false;
+  if (autreOngletEnAttente()) return;
   try {
     localStorage.removeItem(SYNC_KEY);
     localStorage.removeItem(BASE_KEY);
@@ -8000,7 +8031,9 @@ function driveSync() {
   gasRequest(u('meta'), 'GET', null, r => {
     if (!r || r.error) { syncFail(); return; }
     _scriptV2 = !!r.meta;
-    if (_driveLu && !_restore && (r._ts || 0) === _baseTs) { syncPush(); return; }
+    const ts = r._ts || 0;
+    if (_driveLu && !_restore && ts === _baseTs) { syncPush(); return; }
+    if (_conflit && ts === _conflit.ts) { syncDone(); return; }  // toujours bloqué
     if (r.meta && !r.empty) {
       gasRequest(u('load'), 'GET', null, syncIntegrate);
     } else {
@@ -8033,14 +8066,26 @@ function syncIntegrate(d) {
   const remoteJson = JSON.stringify(remote);
   const remoteTs = d._ts || 0;
 
+  // Le Drive contient déjà notre dernier envoi (réponse perdue en route).
+  if (_dirty && !_restore) {
+    if (_envoi && _envoi.ts === remoteTs) {
+      _baseJson = _envoi.json;
+      _baseTs = remoteTs;
+    }
+    if (JSON.stringify(collectData()) === remoteJson) clearDirty();
+  }
+
   if (_restore) {
     // Point de restauration choisi par l'utilisateur : il remplace le Drive.
   } else if (_dirty && _baseTs === remoteTs) {
     // Le Drive n'a pas bougé : nos modifications s'appliquent telles quelles.
   } else if (_dirty && _baseJson) {
-    makeSnapshot(true);
-    applyData(fusion3(JSON.parse(_baseJson), clone(collectData()), remote));
-    toast('Modifications d\u2019un autre appareil récupérées', 'inf', 4000);
+    // Modifié ailleurs depuis notre dernière lecture : rien n'est envoyé ni
+    // remplacé, la saisie reste à l'écran et l'utilisateur choisit.
+    _conflit = { data: remote, json: remoteJson, ts: remoteTs };
+    _driveLu = true;
+    syncDone();
+    return;
   } else {
     // Le Drive fait foi. Si l'appareil avait des modifications jamais
     // envoyées, elles restent dans un point de restauration.
@@ -8064,12 +8109,67 @@ function syncIntegrate(d) {
   syncPush();
 }
 
+/* Sortie d'un envoi bloqué. garder = true : remet la saisie de cet appareil
+   par-dessus la version du Drive, puis envoie. Sinon : reprend le Drive. */
+function resoudreConflit(garder) {
+  const c = _conflit;
+  if (!c) return;
+  _conflit = null;
+  makeSnapshot(true);
+  if (garder) {
+    applyData(fusion3(JSON.parse(_baseJson), clone(collectData()), clone(c.data)));
+  } else {
+    applyData(clone(c.data));
+    clearDirty();
+    toast('Version à jour reprise. La tienne est dans Paramètres > ' +
+      'Sauvegardes de secours.', 'inf', 6000);
+  }
+  _baseJson = c.json;
+  _baseTs = c.ts;
+  if (_dirty) {
+    _editSeq++;
+    writeSyncState({ dirty: true, baseTs: _baseTs });
+    setLocal(BASE_KEY, _baseJson);
+  }
+  writeLocal(_dirty ? Date.now() : c.ts);
+  if (!garder || !saisieEnCours()) render();
+  bandeauConflit();
+  driveSync();
+}
+
+/* Bandeau affiché tant que l'envoi est bloqué, par-dessus toutes les pages. */
+function bandeauConflit() {
+  let el = document.getElementById('conflit');
+  if (!_conflit) { if (el) el.remove(); return; }
+  if (el) return;
+  el = document.createElement('div');
+  el.id = 'conflit';
+  el.className = 'conflit-bar';
+  el.setAttribute('role', 'alert');
+  const txt = document.createElement('div');
+  txt.innerHTML = '<strong>Envoi bloqué : Ekip a été modifié sur un autre ' +
+    'appareil.</strong><br>Ta saisie est gardée ici, mais elle n\u2019est pas ' +
+    'encore enregistrée sur le Drive. Si la même case a changé des deux ' +
+    'côtés, c\u2019est la tienne qui restera en l\u2019ajoutant.';
+  const btns = document.createElement('div');
+  btns.className = 'conflit-btns';
+  [['Ajouter ma saisie à la version à jour', true],
+    ['Abandonner ma saisie', false]].forEach(([label, garder]) => {
+    btns.appendChild(mBtn(label, garder, () => resoudreConflit(garder)));
+  });
+  el.appendChild(txt);
+  el.appendChild(btns);
+  document.body.appendChild(el);
+}
+
 function syncPush() {
+  _conflit = null;
   if (!_dirty) { syncDone(); return; }
   const data = collectData();
   const json = JSON.stringify(data);
   const seq = _editSeq;
   const ts = Math.max(Date.now(), _baseTs + 1);
+  _envoi = { ts: ts, json: json };
   setSaveStatus('saving');
   gasRequest(GAS_URL + '?action=save&base=' + _baseTs, 'POST',
     JSON.stringify(Object.assign({}, data, { _ts: ts })), r => {
@@ -8103,7 +8203,8 @@ function syncDone() {
     if (bandeau) bandeau.remove();
   }
   if (_syncRetryTimer) { clearInterval(_syncRetryTimer); _syncRetryTimer = null; }
-  setSaveStatus(_dirty ? 'saving' : 'ok');
+  setSaveStatus(_conflit ? 'bloque' : _dirty ? 'saving' : 'ok');
+  bandeauConflit();
   if (_syncAgain) { _syncAgain = false; scheduleSync(300); }
 }
 
@@ -8121,7 +8222,7 @@ function syncFail() {
 }
 
 /* Relecture automatique : au retour sur l'app, puis régulièrement tant
-   qu'elle est visible (moins souvent avec l'ancien script, qui renvoie tout
+   qu'elle est visible : toutes les 10 s (chaque minute avec l'ancien script, qui renvoie tout
    le fichier à chaque fois). */
 document.addEventListener('visibilitychange', () => {
   if (!document.hidden) driveSync();
@@ -8130,8 +8231,8 @@ let _pollN = 0;
 setInterval(() => {
   if (document.hidden || !GAS_URL || _syncPending) return;
   _pollN++;
-  if (_scriptV2 || _pollN % 15 === 0) driveSync();
-}, 20000);
+  if (_scriptV2 || _pollN % 6 === 0) driveSync();
+}, 10000);
 
 /* Chargement initial : local d'abord (rapide, hors ligne), puis Drive. */
 function load() {
@@ -8142,6 +8243,7 @@ function load() {
     _restore = !!st.restore;
     _baseTs = st.baseTs || 0;
     _baseJson = localStorage.getItem(BASE_KEY);
+    writeSyncState({ dirty: true, baseTs: _baseTs, restore: _restore });
   } else {
     _baseTs = _localTs;
     _baseJson = JSON.stringify(collectData());
