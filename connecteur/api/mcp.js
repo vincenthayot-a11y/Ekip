@@ -39,33 +39,32 @@ async function enregistrer(qui, outil, args, modifier) {
   const triees = (o) => (o && typeof o === 'object' && !Array.isArray(o)
     ? Object.fromEntries(Object.keys(o).sort().map((k) => [k, triees(o[k])]))
     : Array.isArray(o) ? o.map(triees) : o);
-  for (let essai = 0; essai < 3; essai++) {
-    const avant = await charger();
-    const apres = clone(avant);
-    const { jours, sections, alertes, nom } = modifier(apres, a);
-    const vue = (d) => jours.slice(0, 40).map((j) => voirJour(d, j, sections));
-    const etat = { avant: vue(avant), apres: vue(apres) };
-    const attendu = createHmac('sha256', qui.cle)
-      .update(JSON.stringify([outil, triees(a), jours.map((j) => voirJour(avant, j, sections))]))
-      .digest('hex').slice(0, 10);
-    const resume = nom ? { salarie: nom, jours: jours.map((j) => j.iso), type: a.type, action: a.action } : etat;
-    if (code !== attendu) {
-      return {
-        enregistre: false,
-        message: code
-          ? 'Code non valable : la demande ou les données ont changé. RIEN n\'est enregistré. Relis ce nouvel aperçu à la personne.'
-          : 'APERÇU, rien n\'est enregistré. Relis les montants et les alertes à la personne. Après son accord, rappelle cet outil avec les mêmes informations et ce code.',
-        code: attendu, alertes, ...resume,
-      };
-    }
-    const meta = await gas('meta');
-    if (!meta.meta) throw new Erreur('Enregistrement impossible : le script Google d\'Ekip n\'est pas encore la version protégée. Rien n\'a été enregistré.');
-    apres._ts = Math.max(Date.now(), (avant._ts || 0) + 1);
-    const r = await gas('save', apres, `&base=${avant._ts || 0}`);
-    if (r.ok) return { enregistre: true, message: 'Enregistré dans Ekip.', alertes, ...(nom ? resume : { apres: etat.apres }) };
-    if (!r.conflict) throw new Erreur(`Ekip a refusé l'enregistrement : ${r.error || 'raison inconnue'}`);
+  const avant = await charger();
+  const apres = clone(avant);
+  const { jours, sections, alertes, nom } = modifier(apres, a);
+  const vue = (d) => jours.slice(0, 40).map((j) => voirJour(d, j, sections));
+  const etat = { avant: vue(avant), apres: vue(apres) };
+  // Le code dépend de la version du Drive : toute modification faite ailleurs
+  // depuis l'aperçu bloque l'enregistrement, comme dans l'app.
+  const attendu = createHmac('sha256', qui.cle)
+    .update(JSON.stringify([outil, triees(a), avant._ts || 0])).digest('hex').slice(0, 10);
+  const resume = nom ? { salarie: nom, jours: jours.map((j) => j.iso), type: a.type, action: a.action } : etat;
+  if (code !== attendu) {
+    return {
+      enregistre: false,
+      message: code
+        ? 'BLOQUÉ : la demande a changé, ou Ekip a été modifié ailleurs depuis l\'aperçu. RIEN n\'est enregistré. Relis ce nouvel aperçu à la personne, puis utilise le nouveau code après son accord.'
+        : 'APERÇU, rien n\'est enregistré. Relis les montants et les alertes à la personne. Après son accord, rappelle cet outil avec les mêmes informations et ce code.',
+      code: attendu, alertes, ...resume,
+    };
   }
-  throw new Erreur('Ekip est modifié en même temps ailleurs. Rien n\'est enregistré, réessaie dans un instant.');
+  const meta = await gas('meta');
+  if (!meta.meta) throw new Erreur('Enregistrement impossible : le script Google d\'Ekip n\'est pas encore la version protégée. Rien n\'a été enregistré.');
+  apres._ts = Math.max(Date.now(), (avant._ts || 0) + 1);
+  const r = await gas('save', apres, `&base=${avant._ts || 0}`);
+  if (r.ok) return { enregistre: true, message: 'Enregistré dans Ekip.', alertes, ...(nom ? resume : { apres: etat.apres }) };
+  if (r.conflict) throw new Erreur('BLOQUÉ : Ekip vient d\'être modifié ailleurs. Rien n\'est enregistré. Garde ce qui a été dicté et refais un aperçu avec les mêmes informations.');
+  throw new Erreur(`Ekip a refusé l'enregistrement : ${r.error || 'raison inconnue'}`);
 }
 
 /* ── Outils proposés à Claude ────────────────────────────────────────── */
