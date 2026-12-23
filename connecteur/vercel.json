@@ -1,0 +1,4 @@
+{
+  "rewrites": [{ "source": "/mcp/:cle", "destination": "/api/mcp?cle=:cle" }],
+  "functions": { "api/mcp.js": { "maxDuration": 60 } }
+}
