@@ -20,5 +20,5 @@ mot de passe. Les restrictions sont appliquées ici, pas par Claude.
 
 ## Enregistrement en deux temps
 Un premier appel renvoie un aperçu et un `code`, sans rien écrire. Le second,
-avec ce code, enregistre. Si les données du jour ont changé entre les deux,
-le code n'est plus valable et il faut refaire l'aperçu.
+avec ce code, enregistre. Si Ekip a été modifié ailleurs entre les deux,
+l'enregistrement est bloqué et il faut refaire l'aperçu.
