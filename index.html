@@ -6187,7 +6187,7 @@ const SURPLUS_MAX = 0.20;
      • polyvalent : écart cuisine/salle ....... 3 / jour
      • poste « à éviter » (Jessica en Ouv.) ... 2
    ═══════════════════════════════════════════════════════════════════════════ */
-const APP_VERSION = '7 oct. 2026 — statut synchro + défilement';
+const APP_VERSION = '23 déc. 2026 — protections contre la perte de données';
 
 function optimiserPlanning(ctx) {
   const D = dim(S.y, S.m);
@@ -7634,21 +7634,22 @@ function exportHtml() {
 /* ═══════════════════════════════════════════════════════════════════════════
    STORAGE : LOCAL + GOOGLE DRIVE (Apps Script) AVEC RETRY
    ───────────────────────────────────────────────────────────────────────────
-   Architecture :
-   - Toujours sauvegarder en local d'abord (instantané, jamais d'échec)
-   - Si Drive configuré (GAS_URL) : tentative de synchro avec debounce 800ms
-   - En cas d'échec : retry automatique toutes les 15s tant que _syncPending
-   - Au retour en ligne (event "online") : push immédiat du cache local
-   - Au chargement : comparaison des timestamps local vs Drive, on garde le
-     plus récent (et on pousse le local vers Drive s'il était plus à jour)
+   Architecture (mêmes protections que La Tambouille) :
+   - Toujours sauvegarder en local d'abord (instantané)
+   - Le Drive est TOUJOURS relu avant un envoi. S'il a changé ailleurs depuis
+     la dernière synchro, on fusionne (fusion3) au lieu d'écraser
+   - Aucun envoi tant que le Drive n'a pas été relu depuis l'ouverture
+   - Relecture automatique quand l'app est visible (driveSync)
+   - Modifs non envoyées : marquées dans localStorage (ekip_sync / ekip_base)
+     et reprises à la prochaine ouverture
+   - Le script Google refuse un envoi périmé ou anormal, et garde une copie
+     datée par jour sur le Drive
    ═══════════════════════════════════════════════════════════════════════════ */
 
 let GAS_URL = localStorage.getItem('gas_url') || '';
-let _saveTimer = null;
 let _empsFromStorage = false;
 let _syncPending = false;
 let _syncRetryTimer = null;
-let _lastSyncOk = false;
 
 /* Coefficient de charges patronales (coût employeur = brut × coef).
    1.0 = coût brut seul. À régler avec la valeur réelle donnée par le
@@ -7738,29 +7739,54 @@ function gasRequest(url, method, body, callback) {
     });
 }
 
+/* Contenu synchronisé (sans l'horodatage), toujours dans le même ordre. */
+function collectData() {
+  return {
+    pl: S.pl, ind: S.ind, cp: S.cp, mal: S.mal, pm: S.pm, abs: S.abs, absj: S.absj,
+    notes: S.notes, dc: S.dc, real: S.real, daily: S.daily, closed: S.closed,
+    emps: S.emps,
+    cfg: { chargesCoef: _chargesCoef, hsSeuil: HS_SEUIL_CONTRAT }
+  };
+}
+
+/* Écrit dans localStorage. Si la place manque, sacrifie les plus anciens
+   points de restauration : les données courantes passent en premier. */
+function setLocal(key, value) {
+  for (;;) {
+    try { localStorage.setItem(key, value); return true; }
+    catch (e) {
+      const snaps = listSnapshots();
+      if (!snaps.length) return false;
+      snaps.shift();
+      try {
+        localStorage.removeItem(SNAP_KEY);
+        if (snaps.length) localStorage.setItem(SNAP_KEY, JSON.stringify(snaps));
+      } catch (e2) { /* on réessaie avec moins de points */ }
+    }
+  }
+}
+
+function writeLocal(ts) {
+  return setLocal('plan_v9',
+    JSON.stringify(Object.assign(collectData(), { _ts: ts })));
+}
+
 /* Sauvegarde : local systématique + Drive si configuré. */
 function save() {
   try {
-    const data = {
-      pl: S.pl, ind: S.ind, cp: S.cp, mal: S.mal, pm: S.pm, abs: S.abs, absj: S.absj,
-      notes: S.notes, dc: S.dc, real: S.real, daily: S.daily, closed: S.closed,
-      emps: S.emps,
-      cfg: { chargesCoef: _chargesCoef, hsSeuil: HS_SEUIL_CONTRAT },
-      _ts: Date.now()
-    };
-    // 1. Local toujours sauvegardé (instantané)
-    try { localStorage.setItem('plan_v9', JSON.stringify(data)); } catch (e) { /* quota? */ }
-
-    // 1bis. Snapshot de secours (rotation, au plus 1 toutes les 6h)
+    writeLocal(Date.now());
     try { makeSnapshot(false); } catch (e) { /* best effort */ }
-
-    // 2. Drive si configuré
     if (!GAS_URL) { setSaveStatus('local'); return; }
-    _trySyncToDrive(data);
+    if (!_dirty && _driveLu && JSON.stringify(collectData()) === _baseJson) {
+      setSaveStatus('ok');   // rien de nouveau à envoyer
+      return;
+    }
+    markDirty();
+    setSaveStatus('saving');
+    scheduleSync(800);
   } catch (e) { /* silencieux */ }
 }
 
-/* Tentative de synchro vers Drive avec debounce 800ms (évite de spammer). */
 /* ───────────────────────────────────────────────────────────────────────────
    SAUVEGARDES DE SECOURS (snapshots locaux horodatés)
    ───────────────────────────────────────────────────────────────────────────
@@ -7812,7 +7838,10 @@ function restoreSnapshot(idx) {
   const s = snaps[idx];
   if (!s) return;
   makeSnapshot(true); // sécurise l'état courant avant d'écraser
-  localStorage.setItem('plan_v9', s.data);
+  setLocal('plan_v9', s.data);
+  // La version restaurée doit remplacer celle du Drive à la réouverture
+  // (sinon le Drive, relu au chargement, annulerait la restauration).
+  writeSyncState({ dirty: true, baseTs: _baseTs, restore: true });
   location.reload();
 }
 
@@ -7843,131 +7872,283 @@ function daysSinceBackup() {
   return Math.floor((Date.now() - t) / (24 * 60 * 60 * 1000));
 }
 
-function _trySyncToDrive(data) {
-  if (_saveTimer) clearTimeout(_saveTimer);
-  setSaveStatus('saving');
-  _saveTimer = setTimeout(() => {
-    gasRequest(GAS_URL + '?action=save', 'POST', JSON.stringify(data), r => {
-      if (r && r.ok) {
-        setSaveStatus('ok');
-        _syncPending = false;
-        _lastSyncOk = true;
-        if (_syncRetryTimer) {
-          clearInterval(_syncRetryTimer);
-          _syncRetryTimer = null;
-        }
-      } else {
-        _syncPending = true;
-        _lastSyncOk = false;
-        setSaveStatus('pending');
-        _startSyncRetry();
-      }
-    });
-  }, 800);
-}
+/* ───────────────────────────────────────────────────────────────────────────
+   SYNCHRO DRIVE PROTÉGÉE
+   ───────────────────────────────────────────────────────────────────────────
+   _baseJson / _baseTs : dernière version commune connue avec le Drive.
+   _dirty              : il y a des modifications locales non envoyées.
+   ─────────────────────────────────────────────────────────────────────────── */
+const SYNC_KEY = 'ekip_sync';   // { dirty, baseTs, restore }
+const BASE_KEY = 'ekip_base';   // version commune, gardée tant que dirty
+const DATA_KEYS = ['pl', 'ind', 'cp', 'mal', 'pm', 'abs', 'absj', 'notes', 'dc',
+  'real', 'daily', 'closed', 'emps', 'cfg'];
 
-/* Démarre le retry toutes les 15s tant que la synchro reste en attente. */
-function _startSyncRetry() {
-  if (_syncRetryTimer) return;
-  _syncRetryTimer = setInterval(() => {
-    if (!_syncPending || !GAS_URL) return;
-    try {
-      const raw = localStorage.getItem('plan_v9');
-      if (!raw) return;
-      const data = JSON.parse(raw);
-      gasRequest(GAS_URL + '?action=save', 'POST', JSON.stringify(data), r => {
-        if (r && r.ok) {
-          _syncPending = false;
-          _lastSyncOk = true;
-          setSaveStatus('ok');
-          toast('✓ Synchronisé avec Drive', 'ok');
-          if (_syncRetryTimer) {
-            clearInterval(_syncRetryTimer);
-            _syncRetryTimer = null;
-          }
-        }
-      });
-    } catch (e) { /* silencieux */ }
-  }, 15000);
-}
+let _driveLu = false;    // Drive relu au moins une fois depuis l'ouverture
+let _dirty = false;
+let _restore = false;    // un point de restauration doit remplacer le Drive
+let _baseTs = 0;
+let _baseJson = null;
+let _localTs = 0;
+let _editSeq = 0;        // compteur de modifications locales
+let _syncBusy = false;
+let _syncAgain = false;
+let _syncTimer = null;
+let _scriptV2 = false;   // script Google à jour (réponse « meta » légère)
 
-/* Chargement initial : local d'abord, puis Drive si configuré.
-   Compare les timestamps pour décider quelle source est la plus récente. */
-function load() {
+function readSyncState() {
+  try { return JSON.parse(localStorage.getItem(SYNC_KEY)) || {}; }
+  catch (e) { return {}; }
+}
+function writeSyncState(st) { setLocal(SYNC_KEY, JSON.stringify(st)); }
+
+function markDirty() {
+  _editSeq++;
+  if (_dirty) return;
+  _dirty = true;
+  writeSyncState({ dirty: true, baseTs: _baseTs });
+  if (_baseJson) setLocal(BASE_KEY, _baseJson);
+}
+function clearDirty() {
+  _dirty = false;
+  _restore = false;
   try {
-    // 1. Local d'abord (rapide, disponible hors ligne)
-    _loadFromLocal();
-
-    // 2. Drive si configuré
-    if (GAS_URL) {
-      setSaveStatus('saving');
-      gasRequest(GAS_URL + '?action=load', 'GET', null, d2 => {
-        if (!d2 || !d2.emps) {
-          // Drive inaccessible → on reste sur les données locales
-          setSaveStatus('pending');
-          _syncPending = true;
-          _lastSyncOk = false;
-          _startSyncRetry();
-          toast('Drive inaccessible — données locales utilisées',
-            'warn2', 4000);
-          return;
-        }
-        // Comparer les timestamps
-        const driveTs = d2._ts || 0;
-        let localTs = 0;
-        try {
-          const loc = JSON.parse(localStorage.getItem('plan_v9') || '{}');
-          localTs = loc._ts || 0;
-        } catch (e) { /* silencieux */ }
-
-        if (localTs > driveTs && _syncPending) {
-          // Le local est plus récent (modifs hors ligne) → pousser vers Drive
-          _trySyncToDrive(JSON.parse(localStorage.getItem('plan_v9')));
-          toast('Données locales plus récentes → ' +
-            'synchronisation vers Drive...', 'inf', 3000);
-        } else {
-          // Drive est plus récent (ou égal) → appliquer
-          if (d2.pl)     S.pl     = d2.pl;
-          if (d2.ind)    S.ind    = d2.ind;
-          if (d2.cp)     S.cp     = d2.cp;
-          if (d2.mal)    S.mal    = d2.mal;
-          if (d2.pm)     S.pm     = d2.pm;
-          if (d2.abs)    S.abs    = d2.abs;
-          if (d2.absj)   S.absj   = d2.absj;
-          if (d2.notes)  S.notes  = d2.notes;
-          if (d2.dc)     S.dc     = d2.dc;
-          if (d2.real)   S.real   = d2.real;
-          if (d2.daily)  { S.daily = d2.daily; recalcAllDaily(); }
-          if (d2.closed) S.closed = d2.closed;
-          applyCfg(d2.cfg);
-          if (d2.emps && d2.emps[0] && d2.emps[0].col) {
-            S.emps = d2.emps;
-            _empsFromStorage = true;
-          }
-          // Appliquer CONTRAT_H si première installation
-          S.emps.forEach(e => {
-            if (!_empsFromStorage && CONTRAT_H[e.id] !== undefined) {
-              e.h = CONTRAT_H[e.id];
-            }
-          });
-          // Mise à jour du cache local avec le TS Drive
-          try {
-            localStorage.setItem('plan_v9', JSON.stringify({
-              pl: S.pl, ind: S.ind, cp: S.cp, mal: S.mal, pm: S.pm, abs: S.abs, absj: S.absj,
-              notes: S.notes, dc: S.dc, real: S.real, daily: S.daily, closed: S.closed,
-              emps: S.emps, _ts: driveTs
-            }));
-          } catch (e) { /* silencieux */ }
-        }
-        _syncPending = false;
-        _lastSyncOk = true;
-        render();
-        setSaveStatus('ok');
-      });
-    } else {
-      setSaveStatus('local');
-    }
+    localStorage.removeItem(SYNC_KEY);
+    localStorage.removeItem(BASE_KEY);
   } catch (e) { /* silencieux */ }
+}
+
+/* Fusion à trois : base = dernière version commune, l = ici, r = Drive.
+   Ce qui n'a changé que d'un côté est gardé ; si les deux ont changé la même
+   valeur, celle d'ici l'emporte. Une suppression ne gagne jamais contre une
+   modification. */
+function fusion3(base, l, r) {
+  const eq = (a, b) =>
+    (a == null && b == null) || JSON.stringify(a) === JSON.stringify(b);
+  const isObj = (x) => x !== null && typeof x === 'object' && !Array.isArray(x);
+  if (eq(l, base)) return r;
+  if (eq(r, base) || eq(l, r)) return l;
+  if (l == null) return r;
+  if (r == null) return l;
+  if (isObj(l) && isObj(r)) {
+    const b = isObj(base) ? base : {};
+    const out = {};
+    Object.keys(r).concat(Object.keys(l)).forEach(k => {
+      if (k in out) return;
+      const v = fusion3(b[k], l[k], r[k]);
+      if (v !== undefined) out[k] = v;
+    });
+    return out;
+  }
+  if (Array.isArray(l) && Array.isArray(r)) {
+    const b = Array.isArray(base) ? base : [];
+    const tous = l.concat(r, b);
+    if (tous.every(x => isObj(x) && x.id != null)) {          // salariés
+      const parId = (a) => {
+        const o = {}; a.forEach(x => { o['i' + x.id] = x; }); return o;
+      };
+      const f = fusion3(parId(b), parId(l), parId(r));
+      return Object.keys(f).map(k => f[k]).filter(x => x != null);
+    }
+    if (tous.every(x => x === null || typeof x !== 'object')) { // listes de jours
+      const out = r.filter(x => l.indexOf(x) >= 0 || b.indexOf(x) < 0);
+      l.forEach(x => {
+        if (b.indexOf(x) < 0 && out.indexOf(x) < 0) out.push(x);
+      });
+      return out;
+    }
+  }
+  return l;
+}
+
+/* Remplace l'état de l'app par des données complètes. */
+function applyData(d) {
+  DATA_KEYS.forEach(k => {
+    if (k !== 'emps' && k !== 'cfg' && d[k]) S[k] = d[k];
+  });
+  recalcAllDaily();
+  applyCfg(d.cfg);
+  if (d.emps && d.emps[0] && d.emps[0].col) {
+    S.emps = d.emps;
+    _empsFromStorage = true;
+  }
+  _undoStack.length = 0;  // « Annuler » ne doit pas défaire le travail d'un autre
+}
+
+/* L'utilisateur est-il au milieu d'une saisie qu'un nouvel affichage
+   effacerait ? */
+function saisieEnCours() {
+  if (S.modal) return true;
+  const el = document.activeElement;
+  if (el && /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName)) return true;
+  const form = document.getElementById('saisie-form');
+  return !!(form && form._sig !== undefined && saisieSignature(form) !== form._sig);
+}
+
+function scheduleSync(ms) {
+  if (_syncTimer) clearTimeout(_syncTimer);
+  _syncTimer = setTimeout(() => { _syncTimer = null; driveSync(); }, ms);
+}
+
+/* Synchro complète : relit le Drive, intègre ce qui a changé ailleurs, puis
+   envoie les modifications locales. Seule porte d'entrée vers le Drive. */
+function driveSync() {
+  if (!GAS_URL) return;
+  if (_syncBusy) { _syncAgain = true; return; }
+  _syncBusy = true;
+  const u = (a) => GAS_URL + '?action=' + a + '&t=' + Date.now();
+  // Un script à jour répond { meta, _ts } ; l'ancien renvoie tout le fichier.
+  gasRequest(u('meta'), 'GET', null, r => {
+    if (!r || r.error) { syncFail(); return; }
+    _scriptV2 = !!r.meta;
+    if (_driveLu && !_restore && (r._ts || 0) === _baseTs) { syncPush(); return; }
+    if (r.meta && !r.empty) {
+      gasRequest(u('load'), 'GET', null, syncIntegrate);
+    } else {
+      syncIntegrate(r);
+    }
+  });
+}
+
+function syncIntegrate(d) {
+  // Fichier vide (première connexion) : rien à perdre, on pourra envoyer.
+  const vide = !!d && !d.error && !d.emps &&
+    (d.empty || d._probe || !Object.keys(d).length);
+  if (!d || (!d.emps && !vide)) { syncFail(); return; }
+
+  if (vide) {
+    _baseJson = null;
+    _baseTs = d._ts || 0;
+    _driveLu = true;
+    if (S.emps.length) markDirty();
+    syncPush();
+    return;
+  }
+
+  const premier = !_driveLu;
+  // Rien à envoyer et saisie en cours : on attend que l'écran soit libre.
+  if (!premier && !_dirty && saisieEnCours()) { syncDone(); return; }
+
+  const remote = {};
+  DATA_KEYS.forEach(k => { if (d[k] !== undefined) remote[k] = d[k]; });
+  const remoteJson = JSON.stringify(remote);
+  const remoteTs = d._ts || 0;
+
+  if (_restore) {
+    // Point de restauration choisi par l'utilisateur : il remplace le Drive.
+  } else if (_dirty && _baseTs === remoteTs) {
+    // Le Drive n'a pas bougé : nos modifications s'appliquent telles quelles.
+  } else if (_dirty && _baseJson) {
+    makeSnapshot(true);
+    applyData(fusion3(JSON.parse(_baseJson), clone(collectData()), remote));
+    toast('Modifications d\u2019un autre appareil récupérées', 'inf', 4000);
+  } else {
+    // Le Drive fait foi. Si l'appareil avait des modifications jamais
+    // envoyées, elles restent dans un point de restauration.
+    if (_dirty || (premier && _localTs > remoteTs)) makeSnapshot(true);
+    if (_dirty) {
+      toast('Données du Drive reprises. La version de cet appareil est dans ' +
+        'Paramètres > Sauvegardes de secours.', 'warn2', 7000);
+    }
+    applyData(remote);
+    clearDirty();
+  }
+  _baseJson = remoteJson;
+  _baseTs = remoteTs;
+  _driveLu = true;
+  if (_dirty) {
+    writeSyncState({ dirty: true, baseTs: _baseTs, restore: _restore });
+    setLocal(BASE_KEY, _baseJson);
+  }
+  writeLocal(_dirty ? Date.now() : remoteTs);
+  if (premier ? !S.modal : !saisieEnCours()) render();
+  syncPush();
+}
+
+function syncPush() {
+  if (!_dirty) { syncDone(); return; }
+  const data = collectData();
+  const json = JSON.stringify(data);
+  const seq = _editSeq;
+  const ts = Math.max(Date.now(), _baseTs + 1);
+  setSaveStatus('saving');
+  gasRequest(GAS_URL + '?action=save&base=' + _baseTs, 'POST',
+    JSON.stringify(Object.assign({}, data, { _ts: ts })), r => {
+      if (r && r.conflict) {        // modifié ailleurs à l'instant : on relit
+        _syncAgain = true;
+        syncDone();
+        return;
+      }
+      if (!r || !r.ok) { syncFail(); return; }
+      _baseJson = json;
+      _baseTs = ts;
+      if (_editSeq === seq) {
+        clearDirty();
+        writeLocal(ts);
+      } else {                      // modifié pendant l'envoi
+        _restore = false;
+        writeSyncState({ dirty: true, baseTs: _baseTs });
+        setLocal(BASE_KEY, _baseJson);
+        _syncAgain = true;
+      }
+      syncDone();
+    });
+}
+
+function syncDone() {
+  _syncBusy = false;
+  if (_syncPending) {
+    _syncPending = false;
+    toast('✓ Synchronisé avec Drive', 'ok');
+    const bandeau = document.querySelector('.sync-banner--offline');
+    if (bandeau) bandeau.remove();
+  }
+  if (_syncRetryTimer) { clearInterval(_syncRetryTimer); _syncRetryTimer = null; }
+  setSaveStatus(_dirty ? 'saving' : 'ok');
+  if (_syncAgain) { _syncAgain = false; scheduleSync(300); }
+}
+
+function syncFail() {
+  _syncBusy = false;
+  _syncAgain = false;
+  if (!_syncPending) {
+    toast(_driveLu
+      ? 'Drive inaccessible — modifications gardées sur cet appareil'
+      : 'Drive inaccessible — données locales utilisées', 'warn2', 4000);
+  }
+  _syncPending = true;
+  setSaveStatus('pending');
+  if (!_syncRetryTimer) _syncRetryTimer = setInterval(driveSync, 15000);
+}
+
+/* Relecture automatique : au retour sur l'app, puis régulièrement tant
+   qu'elle est visible (moins souvent avec l'ancien script, qui renvoie tout
+   le fichier à chaque fois). */
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) driveSync();
+});
+let _pollN = 0;
+setInterval(() => {
+  if (document.hidden || !GAS_URL || _syncPending) return;
+  _pollN++;
+  if (_scriptV2 || _pollN % 15 === 0) driveSync();
+}, 20000);
+
+/* Chargement initial : local d'abord (rapide, hors ligne), puis Drive. */
+function load() {
+  _loadFromLocal();
+  const st = readSyncState();
+  if (st.dirty) {
+    _dirty = true;
+    _restore = !!st.restore;
+    _baseTs = st.baseTs || 0;
+    _baseJson = localStorage.getItem(BASE_KEY);
+  } else {
+    _baseTs = _localTs;
+    _baseJson = JSON.stringify(collectData());
+  }
+  if (!GAS_URL) { setSaveStatus('local'); return; }
+  setSaveStatus('saving');
+  driveSync();
 }
 
 /* Restauration depuis localStorage uniquement. */
@@ -7977,6 +8158,7 @@ function _loadFromLocal() {
     try { data = localStorage.getItem('plan_v9'); } catch (e) { /* silencieux */ }
     if (data) {
       const d = JSON.parse(data);
+      _localTs = d._ts || 0;
       if (d.pl)     S.pl     = d.pl;
       if (d.ind)    S.ind    = d.ind;
       if (d.cp)     S.cp     = d.cp;
@@ -8000,13 +8182,9 @@ function _loadFromLocal() {
 
 /* Détection en ligne/hors ligne pour relancer la synchro automatiquement. */
 window.addEventListener('online', () => {
-  if (GAS_URL && _syncPending) {
-    toast('Connexion rétablie — synchronisation...', 'inf');
-    try {
-      const raw = localStorage.getItem('plan_v9');
-      if (raw) _trySyncToDrive(JSON.parse(raw));
-    } catch (e) { /* silencieux */ }
-  }
+  if (!GAS_URL) return;
+  if (_syncPending) toast('Connexion rétablie — synchronisation...', 'inf');
+  driveSync();
 });
 
 window.addEventListener('offline', () => {
@@ -11963,36 +12141,34 @@ function rParametres() {
     if (!url) { toast("Colle d'abord une URL", 'inf'); return; }
     testMsg.innerHTML = "<span style='color:#f59e0b'>⏳ Test en cours...</span>";
     _lastSyncError = '';
-    // 1) Test de lecture
-    gasRequest(url + '?action=load', 'GET', null, (result) => {
-      if (result === null) {
-        testMsg.innerHTML =
-          "<span style='color:#dc2626'>❌ Lecture impossible</span>" +
-          "<div class='sync-diag'>" + escapeHtml(_lastSyncError ||
-            "Vérifie l'URL et les droits du script.") + '</div>';
+    // Lecture seule tant que le script n'est pas à jour : l'ancien script
+    // remplace le fichier par tout ce qu'il reçoit, même un simple test.
+    gasRequest(url + '?action=meta&t=' + Date.now(), 'GET', null, (r) => {
+      const ko = (titre, detail) => {
+        testMsg.innerHTML = "<span style='color:#dc2626'>❌ " + titre + '</span>' +
+          "<div class='sync-diag'>" + escapeHtml(_lastSyncError || detail) + '</div>';
+      };
+      if (!r || r.error) {
+        ko('Lecture impossible', "Vérifie l'URL et les droits du script.");
         return;
       }
-      // 2) Test d'écriture (c'est souvent là que ça coince)
-      testMsg.innerHTML =
-        "<span style='color:#16a34a'>✅ Lecture OK</span> " +
-        "<span style='color:#f59e0b'>⏳ test d'écriture...</span>";
-      _lastSyncError = '';
-      const probe = JSON.stringify({ _probe: true, _ts: Date.now() });
-      gasRequest(url + '?action=save', 'POST', probe, (r2) => {
-        if (r2 && r2.ok) {
-          testMsg.innerHTML =
-            "<span style='color:#16a34a'>✅ Lecture et écriture OK — " +
-            'la synchro fonctionne</span>';
-          toast('Drive opérationnel ✓', 'ok');
-        } else {
-          testMsg.innerHTML =
-            "<span style='color:#16a34a'>✅ Lecture OK</span> · " +
-            "<span style='color:#dc2626'>❌ Écriture refusée</span>" +
-            "<div class='sync-diag'>" + escapeHtml(_lastSyncError ||
-              'Le script ne répond pas « ok » à une écriture. ' +
-              'Vérifie que doPost gère action=save et que le déploiement ' +
-              'est à jour.') + '</div>';
-        }
+      if (!r.meta) {
+        testMsg.innerHTML =
+          "<span style='color:#16a34a'>✅ Lecture OK</span>" +
+          "<div class='sync-diag'>Le script Google est l'ancienne version : " +
+          'pas de copie de secours quotidienne sur le Drive. ' +
+          'Écriture non testée.</div>';
+        return;
+      }
+      const probe = JSON.stringify({ _probe: true });
+      gasRequest(url + '?action=probe', 'POST', probe, (r2) => {
+        if (!r2 || !r2.ok) { ko('Écriture refusée', 'Le script ne répond pas « ok ».'); return; }
+        testMsg.innerHTML =
+          "<span style='color:#16a34a'>✅ Lecture et écriture OK</span>" +
+          "<div class='sync-diag'>Copies de secours sur le Drive : " +
+          (r.backups ? r.backups + ' (dernière : ' + escapeHtml(r.lastBackup) + ')'
+                     : 'la première sera faite au prochain enregistrement') + '</div>';
+        toast('Drive opérationnel ✓', 'ok');
       });
     });
   });
@@ -12002,7 +12178,10 @@ function rParametres() {
     if (url) localStorage.setItem('gas_url', url);
     else localStorage.removeItem('gas_url');
     toast(url ? 'Drive configuré ✓' : 'Drive déconnecté', 'ok');
-    setSaveStatus(url ? 'ok' : 'local');
+    setSaveStatus(url ? 'saving' : 'local');
+    // Nouvelle adresse : on lit ce Drive avant d'y envoyer quoi que ce soit
+    _driveLu = false;
+    driveSync();
     render();
   });
   driveBtns.appendChild(testBtn);
@@ -12175,8 +12354,8 @@ function rParametres() {
   bkDesc.className = 'params-desc';
   const dsb = daysSinceBackup();
   bkDesc.innerHTML = 'Télécharge régulièrement une copie de tes données. ' +
-    'Drive ne conserve qu\u2019une seule version : en cas de problème, ' +
-    'une sauvegarde locale est ton seul recours.' +
+    'Avec le script Google à jour, une copie par jour est aussi ' +
+    'gardée sur le Drive (30 derniers jours).' +
     (dsb === null
       ? " <b style='color:#b45309'>Aucune sauvegarde téléchargée à ce jour.</b>"
       : dsb > 30
@@ -12258,7 +12437,11 @@ function rParametres() {
       msg: 'Confirmer la suppression de toutes les données locales ? ' +
         'Cette action est irréversible.',
       onOk: () => {
-        try { localStorage.removeItem('plan_v9'); } catch (e) {}
+        try {
+          localStorage.removeItem('plan_v9');
+          localStorage.removeItem(SYNC_KEY);
+          localStorage.removeItem(BASE_KEY);
+        } catch (e) {}
         location.reload();
       }
     };
@@ -15034,6 +15217,9 @@ function mSaisie(box, asView) {
   }
 
   const dd = getDaily(S.y, S.m, d) || emptyDaily();
+  // État du jour au moment de l'affichage : sert à repérer, à l'enregistrement,
+  // ce qui a changé ailleurs entre-temps (voir saveSaisieForm).
+  ctx._avant = clone({ daily: getDaily(S.y, S.m, d), real: realDuJour(d) });
 
   // Liste des présents : toujours alimentée par le planning du jour, puis
   // complétée par les ajouts manuels. Les salariés que l'on a explicitement
@@ -15877,6 +16063,8 @@ function mSaisie(box, asView) {
 
   box.appendChild(form);
 
+  form._sig = saisieSignature(form);
+
   // Navigation au clavier : Entrée → champ suivant
   setTimeout(() => { enableEnterNavigation(form); }, 60);
 
@@ -15921,6 +16109,20 @@ function mSaisie(box, asView) {
   foot.appendChild(synthBtn);
   foot.appendChild(rightWrap);
   box.appendChild(foot);
+}
+
+function clone(x) { return x == null ? x : JSON.parse(JSON.stringify(x)); }
+function realDuJour(d) { return (S.real[mk()] || {})[String(d)]; }
+
+/* Empreinte du formulaire de saisie (valeurs affichées), pour savoir si
+   quelque chose y a été modifié depuis l'affichage. */
+function saisieSignature(form) {
+  const v = [];
+  form.querySelectorAll('input, textarea, select').forEach(el => {
+    if (el.classList.contains('saisie-add-input')) return;
+    v.push(el.type === 'checkbox' ? el.checked : el.value);
+  });
+  return JSON.stringify(v);
 }
 
 function saisieBlock(title) {
@@ -16168,9 +16370,18 @@ function employeesByIds(ids, section) {
 function saveSaisieForm(box, d) {
   const form = document.getElementById('saisie-form');
   if (!form) return;
+  // Rien touché dans le formulaire : ne pas réécrire la journée (un
+  // formulaire vide resté ouvert effacerait une fiche saisie ailleurs).
+  const sig = saisieSignature(form);
+  if (sig === form._sig) { save(); return; }
+  form._sig = sig;
   pushUndo();
 
-  const dd = getDaily(S.y, S.m, d) || emptyDaily();
+  const ctxS = saisieCtx();
+  const avant = (ctxS && ctxS._avant) || {};
+  const actuelDaily = clone(getDaily(S.y, S.m, d));
+  const actuelReal = clone(realDuJour(d));
+  const dd = clone(getDaily(S.y, S.m, d)) || emptyDaily();
   const getNum = (id) => {
     const el = document.getElementById(id);
     if (!el) {
@@ -16271,8 +16482,12 @@ function saveSaisieForm(box, d) {
   const obsEl = document.getElementById('saisie_obs');
   dd.obs = obsEl ? obsEl.value : '';
 
-  recalcDailyTotals(dd);
-  setDaily(S.y, S.m, d, dd);
+  // Le formulaire garde la main sur ce qui y a été modifié ; le reste suit
+  // ce qui a pu être enregistré ailleurs depuis l'affichage.
+  const formDaily = clone(dd);
+  const ddF = fusion3(avant.daily, dd, actuelDaily) || dd;
+  recalcDailyTotals(ddF);
+  setDaily(S.y, S.m, d, ddF);
 
   // Heures réelles : lues depuis les champs texte libres (parsées en minutes).
   // Pas de service de nuit : un départ ≤ arrivée = pas de total (saisie à revoir).
@@ -16291,6 +16506,10 @@ function saveSaisieForm(box, d) {
       });
     }
   });
+  const formReal = clone(realDuJour(d));
+  const realF = fusion3(avant.real, formReal, actuelReal);
+  if (realF && Object.keys(realF).length) S.real[mk()][String(d)] = realF;
+  if (ctxS) ctxS._avant = { daily: formDaily, real: formReal };
 
   save();
 }
@@ -18940,7 +19159,9 @@ if (_albertine) {
   }
 }
 
-save();
+// Écriture locale seulement : un appareil resté longtemps fermé ne doit
+// jamais envoyer ses vieilles données au Drive en s'ouvrant.
+writeLocal(_localTs || Date.now());
 render();
 renderAiWidget();
 
